@@ -1,0 +1,357 @@
+#!/data/data/com.termux/files/usr/bin/env python
+"""
+Automated Python package repacker for Linux systems
+Finds site-packages in virtual environments and system locations,
+then repacks packages as .whl files in ~/tmp
+"""
+
+import os
+import sys
+import zipfile
+import argparse
+import logging
+import tempfile
+import shutil
+from pathlib import Path
+from typing import List, Dict, Set
+
+# Set up logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+class PackageRepacker:
+    def __init__(self, output_base: str = "~/tmp"):
+        self.output_base = Path(output_base).expanduser()
+        self.output_base.mkdir(parents=True, exist_ok=True)
+        self.found_site_packages: List[Path] = []
+        
+    def find_site_packages_dirs(self) -> List[Path]:
+        """Find all site-packages directories on the system"""
+        site_packages_dirs = []
+        
+        # Common Linux paths to search
+        search_paths = [
+            # User directories
+            Path.home(),
+            Path.home() / ".local",
+            
+            # System Python paths
+            Path("/data/data/com.termux/files/usr/local/lib"),
+            Path("/data/data/com.termux/files/usr/lib"),
+            
+            # Common virtual environment locations
+            Path.cwd(),
+            Path.cwd().parent,
+        ]
+        
+        # Add PATH directories to search for virtual environments
+        path_dirs = os.environ.get("PATH", "").split(":")
+        for path_dir in path_dirs:
+            if path_dir:
+                search_paths.append(Path(path_dir))
+        
+        # Look for virtual environments in common locations
+        venv_patterns = [".venv", "venv", "env", "virtualenv"]
+        
+        for search_path in search_paths:
+            if not search_path.exists():
+                continue
+                
+            try:
+                # Look for virtual environments
+                for pattern in venv_patterns:
+                    for venv_dir in search_path.rglob(pattern):
+                        if venv_dir.is_dir():
+                            # Check for site-packages in virtual environment
+                            possible_paths = [
+                                venv_dir / "lib" / "python*" / "site-packages",
+                                venv_dir / "lib" / "site-packages",
+                                venv_dir / "Lib" / "site-packages",  # Windows style, just in case
+                            ]
+                            
+                            for possible_path in possible_paths:
+                                for site_pkg in possible_path.parent.glob(possible_path.name):
+                                    if site_pkg.exists() and site_pkg.is_dir():
+                                        site_packages_dirs.append(site_pkg)
+                                        logger.info(f"Found virtualenv site-packages: {site_pkg}")
+                
+                # Look for global site-packages
+                for site_pkg in search_path.rglob("site-packages"):
+                    if site_pkg.is_dir() and site_pkg not in site_packages_dirs:
+                        site_packages_dirs.append(site_pkg)
+                        logger.info(f"Found global site-packages: {site_pkg}")
+                        
+                # Look for dist-packages (Debian/Ubuntu)
+                for dist_pkg in search_path.rglob("dist-packages"):
+                    if dist_pkg.is_dir() and dist_pkg not in site_packages_dirs:
+                        site_packages_dirs.append(dist_pkg)
+                        logger.info(f"Found dist-packages: {dist_pkg}")
+                        
+            except (PermissionError, OSError) as e:
+                logger.debug(f"Permission denied scanning {search_path}: {e}")
+        
+        # Use Python's site module to find additional paths
+        try:
+            import site
+            site_paths = site.getsitepackages()
+            for site_path in site_paths:
+                path_obj = Path(site_path)
+                if path_obj.exists() and path_obj.is_dir() and path_obj not in site_packages_dirs:
+                    site_packages_dirs.append(path_obj)
+                    logger.info(f"Found site package: {path_obj}")
+                    
+            user_site = site.getusersitepackages()
+            if user_site:
+                user_site_path = Path(user_site)
+                if user_site_path.exists() and user_site_path not in site_packages_dirs:
+                    site_packages_dirs.append(user_site_path)
+                    logger.info(f"Found user site-packages: {user_site_path}")
+                    
+        except Exception as e:
+            logger.warning(f"Could not get site packages via site module: {e}")
+        
+        # Remove duplicates and sort
+        unique_dirs = list(set(site_packages_dirs))
+        unique_dirs.sort()
+        
+        self.found_site_packages = unique_dirs
+        return unique_dirs
+    
+    def get_package_info_from_dist_info(self, dist_info_dir: Path) -> Dict:
+        """Extract package metadata from dist-info directory"""
+        metadata = {
+            'name': dist_info_dir.name.split('-')[0],
+            'version': None,
+            'requires_python': None,
+            'dependencies': []
+        }
+        
+        # Try to get version from directory name (format: package-name-version.dist-info)
+        parts = dist_info_dir.stem.split('-')  # .stem removes .dist-info
+        if len(parts) >= 2:
+            metadata['version'] = parts[-1]
+        
+        # Read METADATA file for more information
+        metadata_file = dist_info_dir / 'METADATA'
+        if metadata_file.exists():
+            try:
+                with open(metadata_file, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith('Version:'):
+                            metadata['version'] = line.split(':', 1)[1].strip()
+                        elif line.startswith('Requires-Python:'):
+                            metadata['requires_python'] = line.split(':', 1)[1].strip()
+                        elif line.startswith('Requires-Dist:'):
+                            dep = line.split(':', 1)[1].strip()
+                            metadata['dependencies'].append(dep)
+            except Exception as e:
+                logger.warning(f"Could not read metadata from {metadata_file}: {e}")
+        
+        return metadata
+    
+    def create_wheel_structure(self, package_name: str, metadata: Dict, files: List[Path], 
+                             site_packages_path: Path, temp_dir: Path) -> bool:
+        """Create proper wheel structure in temporary directory"""
+        # Wheel naming convention: {distribution}-{version}-{python tag}-{abi tag}-{platform tag}.whl
+        version = metadata['version'] or '0.0.0'
+        python_tag = 'py3'
+        abi_tag = 'none'
+        platform_tag = 'any'
+        
+        wheel_name = f"{package_name.replace('-', '_')}-{version}-{python_tag}-{abi_tag}-{platform_tag}"
+        wheel_dir = temp_dir / wheel_name
+        
+        # Create wheel structure
+        dist_info_dir = wheel_dir / f"{package_name}-{version}.dist-info"
+        data_dir = wheel_dir / f"{package_name}-{version}.data"
+        
+        dist_info_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Copy files to appropriate locations
+        for file_path in files:
+            relative_path = file_path.relative_to(site_packages_path)
+            
+            # Determine where to put the file in the wheel
+            if str(relative_path).startswith(f"{package_name}/") or str(relative_path).startswith(f"{package_name.replace('-', '_')}/"):
+                # Package files go in root of wheel
+                target_path = wheel_dir / relative_path
+            else:
+                # Other files (scripts, data) go in .data directory
+                target_path = data_dir / 'purelib' / relative_path
+            
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            
+            if (site_packages_path / file_path).exists():
+                shutil.copy2(site_packages_path / file_path, target_path)
+        
+        # Create WHEEL file
+        wheel_file = dist_info_dir / 'WHEEL'
+        with open(wheel_file, 'w') as f:
+            f.write("Wheel-Version: 1.0\n")
+            f.write(f"Generator: auto-repacker 1.0\n")
+            f.write(f"Root-Is-Purelib: true\n")
+            f.write(f"Tag: {python_tag}-{abi_tag}-{platform_tag}\n")
+        
+        # Copy METADATA file if it exists
+        original_metadata = site_packages_path / f"{package_name}-{version}.dist-info" / "METADATA"
+        if original_metadata.exists():
+            shutil.copy2(original_metadata, dist_info_dir / "METADATA")
+        else:
+            # Create basic metadata
+            with open(dist_info_dir / "METADATA", 'w') as f:
+                f.write(f"Metadata-Version: 2.1\n")
+                f.write(f"Name: {package_name}\n")
+                f.write(f"Version: {version}\n")
+        
+        # Create RECORD file for wheel
+        record_file = dist_info_dir / 'RECORD'
+        with open(record_file, 'w') as f:
+            # Write all files in the wheel
+            for wheel_file_path in wheel_dir.rglob('*'):
+                if wheel_file_path.is_file():
+                    relative_in_wheel = wheel_file_path.relative_to(wheel_dir)
+                    file_size = wheel_file_path.stat().st_size
+                    f.write(f"{relative_in_wheel},sha256=...,{file_size}\n")
+            # End with empty line and RECORD file itself
+            f.write(f"{dist_info_dir.name}/RECORD,,\n")
+        
+        return True
+    
+    def repack_package_as_wheel(self, dist_info_dir: Path, site_packages_path: Path, output_dir: Path) -> bool:
+        """Repack a single package as a .whl file"""
+        try:
+            record_file = dist_info_dir / 'RECORD'
+            if not record_file.exists():
+                logger.warning(f"Skipping {dist_info_dir.name}: RECORD file not found")
+                return False
+            
+            # Get package metadata
+            metadata = self.get_package_info_from_dist_info(dist_info_dir)
+            package_name = metadata['name']
+            
+            if not package_name:
+                logger.warning(f"Could not determine package name for {dist_info_dir}")
+                return False
+            
+            # Read files from RECORD
+            files_to_include = []
+            with open(record_file, 'r', encoding='utf-8') as f:
+                for line in f:
+                    file_path = line.split(',')[0].strip()
+                    if file_path and not file_path.endswith('.dist-info/RECORD'):
+                        full_path = site_packages_path / file_path
+                        if full_path.exists():
+                            files_to_include.append(Path(file_path))
+            
+            if not files_to_include:
+                logger.warning(f"No files found for package {package_name}")
+                return False
+            
+            # Create temporary directory for wheel construction
+            with tempfile.TemporaryDirectory() as temp_dir:
+                temp_path = Path(temp_dir)
+                
+                # Create wheel structure
+                if self.create_wheel_structure(package_name, metadata, files_to_include, site_packages_path, temp_path):
+                    # Find the wheel directory we created
+                    wheel_dirs = list(temp_path.glob(f"{package_name.replace('-', '_')}-*"))
+                    if not wheel_dirs:
+                        logger.error(f"Could not find wheel directory for {package_name}")
+                        return False
+                    
+                    wheel_dir = wheel_dirs[0]
+                    
+                    # Create the actual .whl file
+                    version = metadata['version'] or '0.0.0'
+                    wheel_filename = f"{package_name.replace('-', '_')}-{version}-py3-none-any.whl"
+                    wheel_path = output_dir / wheel_filename
+                    
+                    # Create zip file with proper wheel structure
+                    with zipfile.ZipFile(wheel_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                        for file in wheel_dir.rglob('*'):
+                            if file.is_file():
+                                arcname = file.relative_to(temp_path)
+                                zf.write(file, arcname)
+                    
+                    logger.info(f"Created wheel: {wheel_path}")
+                    return True
+            
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error repacking {dist_info_dir.name}: {e}")
+            return False
+    
+    def repack_all_packages(self):
+        """Repack all packages found in all site-packages directories"""
+        total_repacked = 0
+        
+        for site_packages_dir in self.found_site_packages:
+            logger.info(f"Processing site-packages: {site_packages_dir}")
+            
+            # Create output subdirectory for this site-packages
+            env_name = site_packages_dir.parent.parent.name if '.venv' in str(site_packages_dir) or 'venv' in str(site_packages_dir) else 'system'
+            output_dir = self.output_base / env_name
+            output_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Find all dist-info directories
+            dist_info_dirs = list(site_packages_dir.glob('*.dist-info'))
+            package_count = 0
+            
+            for dist_info_dir in dist_info_dirs:
+                if dist_info_dir.is_dir():
+                    if self.repack_package_as_wheel(dist_info_dir, site_packages_dir, output_dir):
+                        package_count += 1
+                        total_repacked += 1
+            
+            logger.info(f"Repacked {package_count} packages from {site_packages_dir}")
+        
+        logger.info(f"Total packages repacked: {total_repacked}")
+        logger.info(f"Wheel files saved to: {self.output_base}")
+
+def main():
+    parser = argparse.ArgumentParser(description='Automatically find and repack Python packages as wheels')
+    parser.add_argument('--output', '-o', default='~/tmp', help='Output directory (default: /sdcard/whl/wheel)')
+    parser.add_argument('--verbose', '-v', action='store_true', help='Enable verbose output')
+    parser.add_argument('--skip-scan', action='store_true', help='Skip system scan and use current environment only')
+    
+    args = parser.parse_args()
+    
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+    
+    try:
+        repacker = PackageRepacker(output_base=args.output)
+        
+        if args.skip_scan:
+            # Use current environment only
+            import site
+            current_site_packages = site.getsitepackages()
+            repacker.found_site_packages = [Path(p) for p in current_site_packages if Path(p).exists()]
+            logger.info(f"Using current environment site-packages: {repacker.found_site_packages}")
+        else:
+            # Scan system for all site-packages
+            logger.info("Scanning system for site-packages directories...")
+            site_packages_dirs = repacker.find_site_packages_dirs()
+            logger.info(f"Found {len(site_packages_dirs)} site-packages directories")
+        
+        if not repacker.found_site_packages:
+            logger.error("No site-packages directories found!")
+            return 1
+        
+        # Repack all packages
+        repacker.repack_all_packages()
+        
+    except Exception as e:
+        logger.error(f"Fatal error: {e}")
+        return 1
+    
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

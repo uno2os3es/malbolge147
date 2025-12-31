@@ -1,0 +1,2 @@
+#!/bin/sh
+for f in *; do bash -c "cd $f && wheel pack .";done

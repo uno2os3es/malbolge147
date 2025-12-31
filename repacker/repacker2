@@ -1,0 +1,159 @@
+#!/data/data/com.termux/files/usr/bin/env python
+"""
+Professional Package Wheel Builder
+Rebuilds wheels from installed packages with all assets (code, scripts, data)
+"""
+
+import sys
+import hashlib
+import base64
+import csv
+import argparse
+import logging
+from pathlib import Path
+from typing import Dict, List, Set, Optional, Tuple
+import shutil
+import zipfile
+import tempfile
+
+logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# (WheelBuilder class unchanged)
+# ---------------------------------------------------------------------------
+
+# ... [WheelBuilder definition unchanged here] ...
+
+
+def find_site_packages() -> List[Path]:
+    """Find all site-packages directories"""
+    candidates = []
+
+    # Current environment
+    import site
+    for sp in site.getsitepackages():
+        p = Path(sp)
+        if p.exists():
+            candidates.append(p)
+
+    user_site = site.getusersitepackages()
+    if user_site:
+        p = Path(user_site)
+        if p.exists():
+            candidates.append(p)
+
+    # Search current directory for venvs
+    cwd = Path.cwd()
+    for pattern in ['.venv', 'venv', 'env']:
+        for venv in cwd.rglob(pattern):
+            if venv.is_dir():
+                for sp in venv.rglob('site-packages'):
+                    if sp.is_dir() and sp not in candidates:
+                        candidates.append(sp)
+
+    return sorted(set(candidates))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Build proper wheel files from installed packages',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Build wheels from current directory (default)
+  %(prog)s
+  
+  # Build from specific site-packages
+  %(prog)s --site-packages /path/to/venv/lib/python3.11/site-packages
+  
+  # Custom output directory
+  %(prog)s --output ./wheels
+  
+  # Build single package
+  %(prog)s --package requests
+        """)
+
+    parser.add_argument(
+        '--site-packages',
+        '-s',
+        type=Path,
+        help='Path to site-packages directory (default: current directory)')
+
+    parser.add_argument('--output',
+                        '-o',
+                        type=Path,
+                        default=Path('./wheels'),
+                        help='Output directory for wheels (default: ./wheels)')
+
+    parser.add_argument('--package',
+                        '-p',
+                        help='Build only this package (by name)')
+
+    parser.add_argument('--verbose',
+                        '-v',
+                        action='store_true',
+                        help='Verbose output')
+
+    parser.add_argument(
+        '--list',
+        '-l',
+        action='store_true',
+        help='List available site-packages directories and exit')
+
+    args = parser.parse_args()
+
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    # List mode
+    if args.list:
+        sites = find_site_packages()
+        print(f"Found {len(sites)} site-packages:")
+        for i, sp in enumerate(sites, 1):
+            print(f"  {i}. {sp}")
+        return 0
+
+    # Determine site-packages (DEFAULT = current dir)
+    if args.site_packages:
+        site_packages = args.site_packages.resolve()
+    else:
+        site_packages = Path.cwd()
+
+    if not site_packages.exists():
+        log.error(f"Site-packages not found: {site_packages}")
+        return 1
+
+    log.info(f"Using site-packages: {site_packages}")
+
+    # Build wheels
+    builder = WheelBuilder(site_packages, args.output)
+
+    if args.package:
+        # Build single package
+        matches = list(site_packages.glob(f"{args.package}*.dist-info"))
+
+        if not matches:
+            log.error(f"Package not found: {args.package}")
+            return 1
+
+        if len(matches) > 1:
+            log.warning(f"Multiple matches for '{args.package}':")
+            for m in matches:
+                log.warning(f"  - {m.name}")
+            log.info(f"Building all matches...")
+
+        built = 0
+        for dist_info in matches:
+            if builder.build_wheel(dist_info):
+                built += 1
+
+        return 0 if built > 0 else 1
+    else:
+        # Build all packages
+        built = builder.build_all()
+        return 0 if built > 0 else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

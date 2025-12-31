@@ -1,0 +1,134 @@
+#!/data/data/com.termux/files/usr/bin/env python
+"""
+Script to repack Python packages from an unpacked site-packages directory.
+Reads RECORD files from .dist-info folders and creates wheel files.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Set
+
+
+def parse_record_file(record_path: Path) -> Set[str]:
+    """Parse a RECORD file and return set of file paths."""
+    files = set()
+    with open(record_path, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            # RECORD format: filename,hash,size
+            parts = line.split(',')
+            if parts:
+                files.add(parts[0])
+    return files
+
+
+def copy_package_files(source_dir: Path, dest_dir: Path, files: Set[str]) -> None:
+    """Copy package files to destination directory."""
+    for file_path in files:
+        src = source_dir / file_path
+        dst = dest_dir / file_path
+        
+        if not src.exists():
+            print(f"  Warning: {file_path} not found, skipping")
+            continue
+        
+        # Create parent directories
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        
+        if src.is_file():
+            shutil.copy2(src, dst)
+        elif src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+
+
+def repack_wheels(source_dir: str, output_dir: str = "wheels"):
+    """
+    Repack all packages in source_dir into wheel files.
+    
+    Args:
+        source_dir: Directory containing unpacked packages
+        output_dir: Directory where wheel files will be saved
+    """
+    source_path = Path(source_dir).resolve()
+    output_path = Path(output_dir).resolve()
+    output_path.mkdir(exist_ok=True)
+    
+    # Find all .dist-info directories
+    dist_info_dirs = sorted(source_path.glob("*.dist-info"))
+    
+    if not dist_info_dirs:
+        print(f"No .dist-info directories found in {source_dir}")
+        return
+    
+    print(f"Found {len(dist_info_dirs)} packages to repack\n")
+    
+    # Create temporary working directory
+    temp_dir = Path("temp_repack")
+    
+    for dist_info in dist_info_dirs:
+        pkg_name = dist_info.name.replace(".dist-info", "")
+        print(f"Processing: {pkg_name}")
+        
+        record_file = dist_info / "RECORD"
+        if not record_file.exists():
+            print(f"  Warning: RECORD file not found in {dist_info.name}, skipping\n")
+            continue
+        
+        try:
+            # Clean temp directory
+            if temp_dir.exists():
+                shutil.rmtree(temp_dir)
+            temp_dir.mkdir()
+            
+            # Parse RECORD file
+            files = parse_record_file(record_file)
+            print(f"  Found {len(files)} files in RECORD")
+            
+            # Copy files to temp directory
+            copy_package_files(source_path, temp_dir, files)
+            
+            # Run wheel pack
+            print(f"  Packing wheel...")
+            result = subprocess.run(
+                ["wheel", "pack", str(temp_dir / dist_info.name)],
+                cwd=str(output_path),
+                capture_output=True,
+                text=True
+            )
+            
+            if result.returncode == 0:
+                print(f"  ✓ Successfully created wheel in {output_dir}/")
+            else:
+                print(f"  ✗ Error packing wheel:")
+                print(f"    {result.stderr}")
+            
+        except Exception as e:
+            print(f"  ✗ Error: {e}")
+        
+        print()
+    
+    # Cleanup
+    if temp_dir.exists():
+        shutil.rmtree(temp_dir)
+    
+    print(f"\nDone! Wheels saved to: {output_path}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Usage: python repack_wheels.py <source_directory> [output_directory]")
+        print("\nExample:")
+        print("  python repack_wheels.py ./my_packages ./wheels")
+        sys.exit(1)
+        source = "/data/data/com.termux/files/home/isaac/venv/lib/python3.12/site-packages"
+        output = "/sdcard/whl"
+    
+ #   source = sys.argv[1]
+#    output = sys.argv[2] if len(sys.argv) > 2 else "wheels"
+    
+    repack_wheels(source, output)

@@ -1,0 +1,200 @@
+#!/data/data/com.termux/files/usr/bin/env python
+import os
+import sys
+import zipfile
+import importlib.metadata
+from pathlib import Path
+import csv
+import hashlib
+from datetime import datetime
+
+try:
+    from packaging import tags
+except ImportError:
+    tags = None
+    print("Warning: 'packaging' module not found. Binary packages may use generic tags. Install with 'pip install packaging'.")
+
+# Configuration
+source_dir = Path('/data/data/com.termux/files/home/isaac/venv/lib/python3.12/site-packages')
+target_dir = Path('/sdcard/whl')
+
+# Ensure target directory exists
+target_dir.mkdir(parents=True, exist_ok=True)
+
+def get_package_tag(dist):
+    """Determine the wheel tag for the distribution."""
+    dist_info_prefix = f"{dist.name.replace('-', '_')}-{dist.version}.dist-info"
+    wheel_path_str = f"{dist_info_prefix}/WHEEL"
+    
+    # Check for existing WHEEL file
+    for file in dist.files or []:
+        if str(file) == wheel_path_str:
+            wheel_content = dist.locate_file(file).read_text()
+            for line in wheel_content.splitlines():
+                if line.startswith('Tag: '):
+                    return line[5:].strip()
+    
+    # Fallback: Determine if pure Python
+    is_pure = True
+    for file in dist.files or []:
+        if file.suffix.lower() in ('.so', '.pyd', '.dll', '.dylib'):
+            is_pure = False
+            break
+    
+    if is_pure:
+        return 'py3-none-any'
+    else:
+        if tags:
+            sys_tag = next(tags.sys_tags())
+            return f"{sys_tag.interpreter}-{sys_tag.abi}-{sys_tag.platform}"
+        else:
+            # Fallback tag
+            py_ver = f"cp{sys.version_info.major}{sys.version_info.minor}"
+            abi = py_ver  # Simplistic ABI
+            plat = sys.platform.replace('-', '_')
+            if plat.startswith('linux'):
+                machine = os.uname().machine.lower()
+                plat = f"manylinux_2_17_{machine}"
+            elif plat.startswith('win'):
+                plat = 'win_amd64' if '64' in os.uname().machine else 'win32'
+            elif plat.startswith('darwin'):
+                plat = 'macosx_10_9_x86_64'  # Simplistic
+            return f"{py_ver}-{py_ver}-{plat}"
+
+def calculate_sha256(file_path):
+    """Calculate SHA-256 hash of a file."""
+    sha256 = hashlib.sha256()
+    with open(file_path, 'rb') as f:
+        for chunk in iter(lambda: f.read(4096), b''):
+            sha256.update(chunk)
+    return f"sha256={sha256.digest().hex()}"
+
+def repack_package(dist):
+    """Repack a distribution into a .whl file."""
+    print(f"\nProcessing package: {dist.name} {dist.version}")
+    
+    # Construct wheel filename
+    wheel_name = f"{dist.name.replace('-', '_')}-{dist.version}-{get_package_tag(dist)}.whl"
+    wheel_path = target_dir / wheel_name
+    
+    # Check if wheel already exists
+    if wheel_path.exists():
+        response = input(f"Wheel file {wheel_path} already exists. Overwrite? (y/n): ").strip().lower()
+        if response != 'y':
+            print(f"Skipping {dist.name} {dist.version} due to existing wheel file.")
+            return
+    
+    print(f"Creating wheel: {wheel_name}")
+    
+    # Read RECORD file
+    dist_info_prefix = f"{dist.name.replace('-', '_')}-{dist.version}.dist-info"
+    record_path_str = f"{dist_info_prefix}/RECORD"
+    record_file = None
+    for file in dist.files or []:
+        if str(file) == record_path_str:
+            record_file = dist.locate_file(file)
+            break
+    
+    if not record_file:
+        print(f"Error: RECORD file not found for {dist.name} {dist.version}. Skipping.")
+        return
+    
+    # Create wheel (zip) file
+    with zipfile.ZipFile(wheel_path, 'w', compression=zipfile.ZIP_DEFLATED) as wheel:
+        record_lines = []
+        files_added = 0
+        
+        # Read RECORD to get files
+        with open(record_file, 'r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            for row in reader:
+                if len(row) < 1:
+                    continue
+                file_path = row[0]
+                if file_path.endswith('.pyc'):
+                    print(f"Skipping .pyc file: {file_path}")
+                    continue
+                # Skip metadata files to avoid duplicates
+                if file_path in (record_path_str, f"{dist_info_prefix}/WHEEL", f"{dist_info_prefix}/METADATA"):
+                    print(f"Skipping metadata file: {file_path}")
+                    continue
+                
+                # Construct full path
+                full_path = dist.locate_file(Path(file_path))
+                if not full_path.exists():
+                    print(f"Warning: File {file_path} not found in package. Skipping.")
+                    continue
+                
+                print(f"Adding file: {file_path}")
+                
+                # Add file to wheel
+                arcname = file_path
+                wheel.write(full_path, arcname)
+                
+                # Update RECORD entry
+                file_size = full_path.stat().st_size
+                file_hash = calculate_sha256(full_path)
+                record_lines.append(f"{file_path},{file_hash},{file_size}")
+                files_added += 1
+        
+        # Write RECORD file
+        print(f"Writing {record_path_str}")
+        record_content = '\n'.join(record_lines) + '\n'
+        wheel.writestr(record_path_str, record_content)
+        
+        # Write WHEEL file
+        wheel_content = (
+            "Wheel-Version: 1.0\n"
+            "Generator: Custom Repacker\n"
+            f"Root-Is-Purelib: {str(not any(file.suffix.lower() in ('.so', '.pyd', '.dll', '.dylib') for file in (dist.files or []))).lower()}\n"
+            f"Tag: {get_package_tag(dist)}\n"
+        )
+        wheel.writestr(f"{dist_info_prefix}/WHEEL", wheel_content)
+        
+        # Sanitize metadata to handle newlines in headers
+        metadata_content = dist.metadata.as_string()
+        # Split metadata into headers and payload
+        headers, body = metadata_content.split('\n\n', 1) if '\n\n' in metadata_content else (metadata_content, '')
+        sanitized_headers = []
+        current_header = []
+        for line in headers.split('\n'):
+            if line.startswith(' '):  # Continuation line
+                current_header.append(line.strip())
+            else:
+                if current_header:
+                    sanitized_headers.append(' '.join(current_header))
+                current_header = [line.strip()]
+        if current_header:
+            sanitized_headers.append(' '.join(current_header))
+        # Reconstruct metadata
+        sanitized_metadata = '\n'.join(sanitized_headers)
+        if body:
+            sanitized_metadata += '\n\n' + body
+        wheel.writestr(f"{dist_info_prefix}/METADATA", sanitized_metadata)
+        
+        print(f"Successfully created {wheel_name} with {files_added} files.")
+        print(f"Wheel saved to: {wheel_path}")
+
+def main():
+    print(f"Starting wheel repacking process at {datetime.now()}")
+    print(f"Source directory: {source_dir}")
+    print(f"Target directory: {target_dir}")
+    
+    if not source_dir.exists():
+        print(f"Error: Source directory {source_dir} does not exist.")
+        sys.exit(1)
+    
+    # Get all distributions
+    dists = list(importlib.metadata.distributions(path=[str(source_dir)]))
+    print(f"Found {len(dists)} distributions to process.")
+    
+    for dist in dists:
+        if dist.files is None:
+            print(f"Skipping {dist.name} {dist.version}: No files recorded.")
+            continue
+        repack_package(dist)
+    
+    print(f"\nRepacking complete at {datetime.now()}")
+
+if __name__ == "__main__":
+    main()
